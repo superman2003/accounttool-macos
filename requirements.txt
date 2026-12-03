@@ -1,0 +1,6 @@
+curl_cffi>=0.7
+PySocks>=1.7.1
+customtkinter>=6.0
+playwright>=1.58,<2
+pywin32>=306; sys_platform == "win32"
+keyring>=25,<26; sys_platform == "darwin"
