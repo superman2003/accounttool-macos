@@ -243,14 +243,14 @@ class HTTP:
         proxy = options["proxy"] if not mailbox or options["mail_use_proxy"] else None
         self.session = requests.Session(impersonate=options["browser"], proxy=proxy, timeout=30)
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, *, retry_attempts=None, **kwargs):
         """Retry reads and HTTPS writes that failed before application data was sent."""
         method = method.upper()
         read_request = method in ("GET", "HEAD")
         if not read_request:
             kwargs.setdefault("allow_redirects", False)
         options = current_connection()
-        attempts = options.get("retry_attempts", 5)
+        attempts = retry_attempts if retry_attempts is not None else options.get("retry_attempts", 5)
         relay = options.get("relay")
         fresh_options = (CurlOpt.FRESH_CONNECT, CurlOpt.FORBID_REUSE)
         missing = object()
@@ -556,6 +556,17 @@ class Mailbox:
         self.target_email = target_email
         # A separate session prevents forwarding the ChatGPT AT to the mailbox API.
         self.http = HTTP(mailbox=True)
+
+    def unavailable_before_change(self):
+        try:
+            response = self.http.request("GET", self.url, timeout=8, retry_attempts=1)
+            data = response.json()
+        except (OperationError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        return any(isinstance(details, dict) and details.get("code") in (602, "602")
+                   for details in (data, data.get("error"), data.get("detail")))
 
     def latest(self):
         data = self.http.json("GET", self.url)

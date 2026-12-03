@@ -25,7 +25,7 @@ def is_linked_email_error(reason):
 
 def is_unavailable_mailbox(stage, status, email_changed, reason):
     return (
-        stage in ("email_eligibility", "email_wait_code")
+        stage in ("mailbox_preflight", "email_eligibility", "email_wait_code")
         and status == "blocked"
         and email_changed is False
         and "account is unavailable | 602" in reason.casefold()
@@ -109,6 +109,8 @@ class TargetPool:
             pool_status = outcome_pool_status(outcome)
             if previous.get("status") in ("used", "linked"):
                 pool_status = previous["status"]
+            elif previous.get("status") == "uncertain" and event.get("email_changed") is not False and pool_status != "used":
+                pool_status = "uncertain"
             elif previous.get("status") == "unavailable" and pool_status != "used":
                 continue
             entries[email] = {
@@ -178,10 +180,12 @@ class TargetPool:
                 entry["status"] != "available" and entry.get("account") != account
             ):
                 raise OperationError("该目的邮箱已被占用，请重新校验抽取。", "busy")
+            previous_status = entry["status"]
             entry.update(account=account, job_status="running", reason="正在处理该账号", updated_at=timestamp())
             if entry["status"] not in ("used", "uncertain"):
                 entry["status"] = "in_progress"
             save_json(self.path, entries)
+            return previous_status
 
     def finish(self, account, target, outcome):
         with self._lock, exclusive_run(self.lock_path, blocking=True):

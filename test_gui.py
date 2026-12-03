@@ -513,7 +513,7 @@ class GUItests(unittest.TestCase):
             return backends[original]
         def login(email, password, secret):
             return {"access_token": "new-at", "email": email, "user_id": "user-1", "authenticated_factor_id": "new-factor"}
-        with patch.object(gui, "acquire_token", side_effect=acquire), patch.object(change, "ROOT", self.root), patch.object(change, "Backend", side_effect=backend), patch.object(change, "Mailbox") as mailbox, patch.object(change, "fresh_totp", return_value="123456"), patch.object(change, "login", side_effect=login):
+        with patch.object(gui, "acquire_token", side_effect=acquire), patch.object(gui.Mailbox, "unavailable_before_change", return_value=False), patch.object(change, "ROOT", self.root), patch.object(change, "Backend", side_effect=backend), patch.object(change, "Mailbox") as mailbox, patch.object(change, "fresh_totp", return_value="123456"), patch.object(change, "login", side_effect=login):
             mailbox.return_value.latest.return_value = None
             mailbox.return_value.wait.return_value = "123456"
             self.app.start_batch()
@@ -558,13 +558,41 @@ class GUItests(unittest.TestCase):
             "token_path": self.root / "state" / "pool-test.at.json", "resume": True,
         }
         token = {"access_token": "dummy-at", "original_email": backend.email, "email": backend.email, "user_id": "user-1"}
-        with patch.object(gui, "acquire_token", return_value=token), patch.object(change, "ROOT", self.root), patch.object(change, "Backend", return_value=backend), patch.object(change, "Mailbox") as mailbox:
+        with patch.object(gui, "acquire_token", return_value=token), patch.object(gui.Mailbox, "unavailable_before_change", return_value=False), patch.object(change, "ROOT", self.root), patch.object(change, "Backend", return_value=backend), patch.object(change, "Mailbox") as mailbox:
             mailbox.return_value.latest.return_value = None
             outcome = self.app._perform_task("change", payload, lambda text: None)
         self.assertTrue(outcome["target_linked"])
         self.assertEqual(outcome["http_status"], 403)
         self.assertIn("请求向目的邮箱发送验证码", outcome["reason"])
         self.assertEqual(self.app.target_pool.entries()[task["target"]["email"]]["status"], "linked")
+
+    def test_mailbox_preflight_excludes_602_before_login_and_skips_uncertain_recovery(self):
+        self.fill_batch()
+        task = self.app.batch_tasks[0]
+        payload = {
+            **task, "token": None, "mode": "account", "pool": True,
+            "timeout": 180, "connection": dict(gui.DEFAULT_SETTINGS),
+            "token_path": self.root / "state" / "preflight.at.json", "resume": True,
+        }
+        with patch.object(common.HTTP, "request") as probe, patch.object(gui, "acquire_token") as acquire:
+            probe.return_value.json.return_value = {"error": {"code": "602"}}
+            outcome = self.app._perform_task("change", payload, lambda text: None)
+        acquire.assert_not_called()
+        probe.assert_called_once_with("GET", task["target"]["code_api"], timeout=8, retry_attempts=1)
+        self.assertIn("目的邮箱已自动剔除", outcome["reason"])
+        self.assertEqual(self.app.target_pool.entries()[task["target"]["email"]]["status"], "unavailable")
+
+        task = self.app.batch_tasks[1]
+        account, target = task["account"]["email"], task["target"]
+        self.app.target_pool.reserve(account, target)
+        self.app.target_pool.finish(account, target, {
+            "ok": False, "status": "uncertain", "email_changed": None, "reason": "待确认",
+        })
+        with patch.object(common.HTTP, "request") as probe, patch.object(gui, "acquire_token", side_effect=common.OperationError("test login blocked")) as acquire:
+            self.app._perform_task("change", {**payload, **task}, lambda text: None)
+        probe.assert_not_called()
+        acquire.assert_called_once()
+        self.assertEqual(self.app.target_pool.entries()[target["email"]]["status"], "uncertain")
 
     def test_batch_resume_loads_only_the_task_token(self):
         self.fill_batch()

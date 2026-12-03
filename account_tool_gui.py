@@ -31,7 +31,7 @@ from target_pool import EXCLUDED_DESTINATIONS, POOL_LABELS, TargetPool, is_linke
 from login_get_at import acquire_token
 from connection_options import BROWSER_PRESETS, DEFAULT_SETTINGS, detect_local_proxy, load_settings, normalize_proxy, task_connection, validate_settings
 from protocol_common import (
-    ROOT, OperationError, exclusive_account, exclusive_run, load_json, normalize_secret, parse_token,
+    ROOT, Mailbox, OperationError, exclusive_account, exclusive_run, load_json, normalize_secret, parse_token,
     read_account, record, save_json, split_account_fields,
 )
 
@@ -1358,6 +1358,7 @@ class AccountTool(ctk.CTk):
         token_path = payload.get("token_path", ROOT / "at.json")
         current_stage = "connection"
         reserved = False
+        previous_pool_status = None
         with ExitStack() as locks:
             try:
                 if not payload.get("pool"):
@@ -1375,7 +1376,7 @@ class AccountTool(ctk.CTk):
                     except (OSError, OperationError, ValueError):
                         return {"ok": False, "status": "blocked", "reason": "该账号在执行前已有新记录，请核对后再操作。"}
                 if payload.get("pool"):
-                    self.target_pool.reserve(account["email"], payload["target"])
+                    previous_pool_status = self.target_pool.reserve(account["email"], payload["target"])
                     reserved = True
                 progress("正在建立任务连接")
                 with task_connection(payload["connection"], progress=progress, account=account["email"], target_email=payload["target"]["email"]) as connection:
@@ -1385,6 +1386,14 @@ class AccountTool(ctk.CTk):
                     progress("连接配置 " + description)
                     record(account["email"], payload["target"]["email"], "connection", "configured", description,
                            browser_template=connection["browser"], proxy_row=connection.get("proxy_row"))
+                    if action == "change" and previous_pool_status in ("available", "attempted"):
+                        target = payload["target"]
+                        progress("正在预检目的邮箱")
+                        mailbox = Mailbox(target["code_api"], target["email"])
+                        with mailbox.http.session:
+                            if mailbox.unavailable_before_change():
+                                current_stage = "mailbox_preflight"
+                                raise OperationError("接码 API 返回错误。Account is unavailable | 602", "blocked")
                     if payload.get("resume") and token_path.exists():
                         token = parse_token(token_path.read_text(encoding="utf-8-sig"))
                         if token.get("original_email") != account["email"]:
@@ -1418,12 +1427,16 @@ class AccountTool(ctk.CTk):
                     else:
                         record(account["email"], payload["target"]["email"], current_stage, status, reason,
                                http_status=getattr(error, "http_status", None), curl_code=getattr(error, "curl_code", None),
-                               request_sent=getattr(error, "request_sent", None))
+                               request_sent=getattr(error, "request_sent", None),
+                               **({"email_changed": False} if current_stage == "mailbox_preflight" else {}))
                 except (OSError, OperationError) as storage_error:
                     reason += f"\n操作记录写入失败（{type(storage_error).__name__}）。"
                 stage = job.state.get("stage", current_stage) if job else current_stage
-                email_changed = job.state.get("email_changed", False) if job else False
-                label = STAGE_LABELS.get(stage, {"login": "登录", "connection": "建立连接"}.get(stage, stage))
+                email_changed = None if previous_pool_status == "uncertain" else False
+                if job:
+                    email_changed = job.state.get("email_changed", email_changed)
+                label = STAGE_LABELS.get(stage, {"login": "登录", "connection": "建立连接",
+                                                 "mailbox_preflight": "预检目的邮箱"}.get(stage, stage))
                 outcome = {
                     "ok": False, "action": action, "reason": label + " · " + reason, "status": status,
                     "state_path": str(job.state_path) if job and job.state_path else None,
