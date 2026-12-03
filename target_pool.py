@@ -10,8 +10,9 @@ from protocol_common import OperationError, exclusive_run, load_json, save_json,
 
 POOL_LABELS = {
     "available": "可用", "in_progress": "处理中", "used": "已使用",
-    "linked": "已被绑定", "uncertain": "待确认", "attempted": "已尝试",
+    "linked": "已被绑定", "uncertain": "待确认", "attempted": "已尝试", "unavailable": "已剔除",
 }
+EXCLUDED_DESTINATIONS = ("linked", "unavailable")
 
 
 def is_linked_email_error(reason):
@@ -22,6 +23,15 @@ def is_linked_email_error(reason):
     ))
 
 
+def is_unavailable_mailbox(stage, status, email_changed, reason):
+    return (
+        stage in ("email_eligibility", "email_wait_code")
+        and status == "blocked"
+        and email_changed is False
+        and "account is unavailable | 602" in reason.casefold()
+    )
+
+
 def outcome_pool_status(outcome):
     if outcome.get("ok") or outcome.get("email_changed") is True:
         return "used"
@@ -29,6 +39,8 @@ def outcome_pool_status(outcome):
         return "linked"
     if outcome.get("status") == "uncertain" or outcome.get("email_changed") is None:
         return "uncertain"
+    if outcome.get("target_unavailable"):
+        return "unavailable"
     return "attempted"
 
 
@@ -80,17 +92,25 @@ class TargetPool:
             email = event["target_email"].strip().lower()
             previous = entries.get(email, {})
             when = event.get("time") or ""
-            if previous.get("updated_at", "") >= when:
-                continue
             reason = event.get("reason") or ""
+            unavailable = is_unavailable_mailbox(stage, status, event.get("email_changed"), reason)
+            if previous.get("updated_at", "") >= when:
+                if (unavailable and previous.get("status") == "attempted"
+                        and previous.get("account") == event.get("account")
+                        and (previous.get("reason") or "").endswith(reason)):
+                    previous["status"] = "unavailable"
+                continue
             outcome = {
                 "ok": status in ("success", "already_complete") and stage == "complete",
                 "status": status, "email_changed": event.get("email_changed", False),
                 "target_linked": stage in ("email_begin", "email_verify") and is_linked_email_error(reason),
+                "target_unavailable": unavailable,
             }
             pool_status = outcome_pool_status(outcome)
             if previous.get("status") in ("used", "linked"):
                 pool_status = previous["status"]
+            elif previous.get("status") == "unavailable" and pool_status != "used":
+                continue
             entries[email] = {
                 **previous, "email": email, "status": pool_status,
                 "account": event.get("account") or previous.get("account", ""),
@@ -126,7 +146,7 @@ class TargetPool:
                      and item.get("code_api") and item["email"] not in originals]
         previous_targets = {}
         for item in sorted(entries.values(), key=lambda entry: entry.get("updated_at", "")):
-            if item.get("account") in originals and item["status"] != "linked":
+            if item.get("account") in originals and item["status"] not in EXCLUDED_DESTINATIONS:
                 if item["email"] in originals:
                     raise OperationError("原账号列表与已有任务的目的邮箱重叠，请先核对恢复任务。", "blocked")
                 previous_targets[item["account"]] = item
@@ -154,7 +174,7 @@ class TargetPool:
         with self._lock, exclusive_run(self.lock_path, blocking=True):
             entries = self._read()
             entry = entries.get(target["email"])
-            if entry is None or entry.get("code_api") != target["code_api"] or entry["status"] == "linked" or (
+            if entry is None or entry.get("code_api") != target["code_api"] or entry["status"] in EXCLUDED_DESTINATIONS or (
                 entry["status"] != "available" and entry.get("account") != account
             ):
                 raise OperationError("该目的邮箱已被占用，请重新校验抽取。", "busy")
@@ -177,3 +197,4 @@ class TargetPool:
                 reason="换绑与全部登出完成" if outcome["ok"] else outcome["reason"], updated_at=timestamp(),
             )
             save_json(self.path, entries)
+            return status

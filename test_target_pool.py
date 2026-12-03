@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from batch_import import parse_account_list, parse_target_list
-from protocol_common import OperationError
+from protocol_common import OperationError, timestamp
 from target_pool import TargetPool
 
 
@@ -85,6 +85,30 @@ class TargetPoolTests(unittest.TestCase):
         })
         task = self.pool.plan(self.accounts(1))[0]
         self.assertNotEqual(task["target"]["email"], "new0@example.com")
+
+    def test_mailbox_602_is_quarantined_and_replaced_after_reimport(self):
+        old_target, uncertain_target = self.targets[:2]
+        accounts = self.accounts()
+        reason = "接码 API 返回错误。Account is unavailable | 602"
+        for account, target in zip(accounts, (old_target, uncertain_target)):
+            self.pool.reserve(account["email"], target)
+        events = [
+            {"stage": "email_eligibility", "email_changed": False},
+            {"stage": "email_verify", "email_changed": None},
+        ]
+        with (self.root / "operations.jsonl").open("w", encoding="utf-8") as journal:
+            for account, target, event in zip(accounts, (old_target, uncertain_target), events):
+                journal.write(json.dumps(dict(event, account=account["email"], target_email=target["email"],
+                                              status="blocked", reason=reason, time=timestamp())) + "\n")
+        restarted = TargetPool(self.root)
+        restarted.import_targets(self.targets)
+        self.assertEqual(restarted.entries()[old_target["email"]]["status"], "unavailable")
+        self.assertEqual(restarted.entries()[uncertain_target["email"]]["status"], "uncertain")
+        with self.assertRaises(OperationError):
+            restarted.reserve(accounts[0]["email"], old_target)
+        tasks = restarted.plan(accounts)
+        self.assertNotEqual(tasks[0]["target"]["email"], old_target["email"])
+        self.assertEqual(tasks[1]["target"]["email"], uncertain_target["email"])
 
     def test_migrates_previous_version_logs_and_recovery_states(self):
         events = [

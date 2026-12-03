@@ -27,7 +27,7 @@ from operation_history import (
 )
 from success_records import migrate_success_records, normalize_success_text
 from review_403 import can_change_in_browser, read_latest_403, show_window as show_403_window
-from target_pool import TargetPool, POOL_LABELS, is_linked_email_error
+from target_pool import EXCLUDED_DESTINATIONS, POOL_LABELS, TargetPool, is_linked_email_error, is_unavailable_mailbox
 from login_get_at import acquire_token
 from connection_options import BROWSER_PRESETS, DEFAULT_SETTINGS, detect_local_proxy, load_settings, normalize_proxy, task_connection, validate_settings
 from protocol_common import (
@@ -1155,7 +1155,7 @@ class AccountTool(ctk.CTk):
             nonlocal submitted
             with exclusive_run(self.target_pool.lock_path, blocking=True):
                 destination = self.target_pool.entries().get(target.lower())
-                if destination and (destination["status"] == "linked" or (
+                if destination and (destination["status"] in EXCLUDED_DESTINATIONS or (
                     destination["status"] != "available" and destination.get("account", "").casefold() != account.casefold()
                 )):
                     raise BrowserChangeError("目的邮箱在邮箱池中已被占用，请核对后另选地址。")
@@ -1422,17 +1422,21 @@ class AccountTool(ctk.CTk):
                 except (OSError, OperationError) as storage_error:
                     reason += f"\n操作记录写入失败（{type(storage_error).__name__}）。"
                 stage = job.state.get("stage", current_stage) if job else current_stage
+                email_changed = job.state.get("email_changed", False) if job else False
                 label = STAGE_LABELS.get(stage, {"login": "登录", "connection": "建立连接"}.get(stage, stage))
                 outcome = {
                     "ok": False, "action": action, "reason": label + " · " + reason, "status": status,
                     "state_path": str(job.state_path) if job and job.state_path else None,
-                    "email_changed": job.state.get("email_changed", False) if job else False,
+                    "email_changed": email_changed,
                     "target_linked": stage in ("email_begin", "email_verify") and status != "uncertain" and is_linked_email_error(reason),
+                    "target_unavailable": is_unavailable_mailbox(stage, status, email_changed, reason),
                     "http_status": getattr(error, "http_status", None),
                 }
             if reserved:
                 try:
-                    self.target_pool.finish(account["email"], payload["target"], outcome)
+                    pool_status = self.target_pool.finish(account["email"], payload["target"], outcome)
+                    if pool_status == "unavailable":
+                        outcome["reason"] += "，目的邮箱已自动剔除，可重新校验并抽取"
                 except (OSError, ValueError, OperationError) as error:
                     # The durable reservation continues excluding this destination.
                     progress(f"邮箱池结果保存失败（{type(error).__name__}），分配记录已保留。")
