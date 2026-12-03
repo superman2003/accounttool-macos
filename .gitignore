@@ -6,3 +6,5 @@
 !/assets/account_tool.ico
 !/assets/account_tool.png
 !/.github/workflows/build-macos.yml
+!/README.md
+!/LICENSE
